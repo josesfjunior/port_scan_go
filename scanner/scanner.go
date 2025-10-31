@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,31 +24,6 @@ func TryConnect(ctx context.Context, target string, port int, timeout time.Durat
 	return true, nil
 }
 
-func ScanHost(ctx context.Context, h models.Host, timeout time.Duration) models.HostStatus {
-	res := models.HostStatus{Target: h.Target}
-	var ports []models.Port
-	if h.PortList != nil {
-		ports = append(ports, h.PortList.List...)
-	}
-	if h.Port != nil {
-		ports = append(ports, *h.Port)
-	}
-
-	for _, p := range ports {
-		open, err := TryConnect(ctx, h.Target, p.Number, timeout)
-		ps := models.PortStatus{
-			Type:   p.Type,
-			Number: p.Number,
-			Open:   open,
-		}
-		if err != nil && !open {
-			ps.Error = err.Error()
-		}
-		res.Ports = append(res.Ports, ps)
-	}
-	return res
-}
-
 func ScanHostsParallel(ctx context.Context, hosts models.Hosts, timeout time.Duration, concurrency int) models.HostsStatus {
 	start := time.Now()
 	out := models.HostsStatus{}
@@ -62,26 +38,26 @@ func ScanHostsParallel(ctx context.Context, hosts models.Hosts, timeout time.Dur
 			totalPorts += int32(len(h.PortList.List))
 		}
 		if h.Port != nil {
-			totalPorts += 1
+			totalPorts++
 		}
 	}
 
 	fmt.Fprintf(os.Stderr, "Starting scan: %d host(s), %d port(s) total, concurrency=%d\n", totalHosts, totalPorts, concurrency)
 
-	sem := make(chan struct{}, concurrency)
-	type resultItem struct {
-		index int
-		h     models.HostStatus
-	}
-	results := make(chan resultItem)
-
+	results := make(chan models.HostStatus, totalHosts)
 	var finishedHosts int32
 	var totalOpenPorts int32
 
-	for i, h := range hosts.List {
-		i := i
+	sem := make(chan struct{}, concurrency)
+
+	var wgHosts sync.WaitGroup
+	wgHosts.Add(totalHosts)
+
+	for _, h := range hosts.List {
 		h := h
 		go func() {
+			defer wgHosts.Done()
+
 			var ports []models.Port
 			if h.PortList != nil {
 				ports = append(ports, h.PortList.List...)
@@ -92,19 +68,24 @@ func ScanHostsParallel(ctx context.Context, hosts models.Hosts, timeout time.Dur
 
 			fmt.Fprintf(os.Stderr, "Scanning host %s (%d port(s))...\n", h.Target, len(ports))
 
-			type psres struct {
-				idx int
-				ps  models.PortStatus
-			}
-			ch := make(chan psres, len(ports))
+			resultsByIdx := make([]models.PortStatus, len(ports))
+			var wgPorts sync.WaitGroup
+			wgPorts.Add(len(ports))
 
 			for idx, p := range ports {
 				idx := idx
 				p := p
-				sem <- struct{}{}
+
 				go func() {
+					defer wgPorts.Done()
+					sem <- struct{}{}
 					defer func() { <-sem }()
-					open, err := TryConnect(ctx, h.Target, p.Number, timeout)
+
+					dialCtx, cancel := context.WithTimeout(context.Background(), timeout)
+					defer cancel()
+
+					open, err := TryConnect(dialCtx, h.Target, p.Number, timeout)
+
 					ps := models.PortStatus{
 						Type:   p.Type,
 						Number: p.Number,
@@ -113,41 +94,45 @@ func ScanHostsParallel(ctx context.Context, hosts models.Hosts, timeout time.Dur
 					if err != nil && !open {
 						ps.Error = err.Error()
 					}
-					ch <- psres{idx: idx, ps: ps}
+					resultsByIdx[idx] = ps
 				}()
 			}
 
-			resultsByIdx := make([]models.PortStatus, len(ports))
+			wgPorts.Wait()
+
 			openCount := 0
-			for k := 0; k < len(ports); k++ {
-				r := <-ch
-				resultsByIdx[r.idx] = r.ps
-				if resultsByIdx[r.idx].Open {
+			for _, ps := range resultsByIdx {
+				if ps.Open {
 					openCount++
 				}
 			}
-			close(ch)
-
 			atomic.AddInt32(&totalOpenPorts, int32(openCount))
 			idxDone := atomic.AddInt32(&finishedHosts, 1)
 
 			fmt.Fprintf(os.Stderr, "Done %s: checked %d port(s), %d open. Progress: %d/%d hosts completed\n",
 				h.Target, len(ports), openCount, idxDone, totalHosts)
 
-			hostStatus := models.HostStatus{
+			results <- models.HostStatus{
 				Target: h.Target,
 				Ports:  resultsByIdx,
 			}
-			results <- resultItem{index: i, h: hostStatus}
 		}()
 	}
 
+	go func() {
+		wgHosts.Wait()
+		close(results)
+	}()
+
 	collected := make([]models.HostStatus, totalHosts)
-	for i := 0; i < totalHosts; i++ {
-		r := <-results
-		collected[r.index] = r.h
+	for hostStatus := range results {
+		for i, h := range hosts.List {
+			if h.Target == hostStatus.Target {
+				collected[i] = hostStatus
+				break
+			}
+		}
 	}
-	close(results)
 
 	out.List = collected
 
